@@ -516,7 +516,7 @@ function csvUrl(u){
   let m = u.match(/\/spreadsheets\/d\/e\/([\w-]+)/);
   if (m) return `https://docs.google.com/spreadsheets/d/e/${m[1]}/pub?output=csv${g ? '&single=true&gid='+g[1] : ''}`;
   m = u.match(/\/spreadsheets\/d\/([\w-]+)/);
-  if (m) return `https://docs.google.com/spreadsheets/d/${m[1]}/gviz/tq?tqx=out:csv${g ? '&gid='+g[1] : ''}`;
+  if (m) return {sheet:m[1], gid:g ? g[1] : ''};
   return /^https:\/\//.test(u) ? u : '';
 }
 function parseCSV(s){
@@ -551,26 +551,49 @@ function setStatus(kind){
   if (!settings.sheetUrl) { st.textContent = ''; return; }
   st.className = 'status' + (kind === 'err' ? ' err' : '');
   st.innerHTML = '<i></i>';
-  st.append(kind === 'err' ? '연결이 끊겼어요. 설정에서 확인해 주세요.' : '연결됨 · 10초마다 새 소원을 확인해요');
+  st.append(kind === 'err' ? '시트를 읽지 못하고 있어요. 설정에서 확인해 주세요.' : '연결됨 · 10초마다 새 소원을 확인해요');
 }
 let polling = false;
+let jn = 0;
+function jsonp(sheet, gid){
+  return new Promise((res, rej) => {
+    const cb = '__wishcb' + (++jn), sc = document.createElement('script');
+    const clean = () => { clearTimeout(t); delete window[cb]; sc.remove(); };
+    const t = setTimeout(() => { clean(); rej(new Error('blocked')); }, 9000);
+    window[cb] = d => { clean(); res(d); };
+    sc.onerror = () => { clean(); rej(new Error('blocked')); };
+    sc.onload = () => { if (window[cb]) { clean(); rej(new Error('blocked')); } };
+    sc.src = `https://docs.google.com/spreadsheets/d/${sheet}/gviz/tq?tqx=${encodeURIComponent('out:json;responseHandler:' + cb)}&headers=1${gid ? '&gid=' + gid : ''}&_=${Date.now()}`;
+    document.head.append(sc);
+  });
+}
+async function readSheet(src){
+  if (typeof src === 'object') {
+    const d = await jsonp(src.sheet, src.gid);
+    if (!d || d.status === 'error' || !d.table) throw new Error((d && d.errors && d.errors[0] && (d.errors[0].detailed_message || d.errors[0].message)) || 'blocked');
+    const head = d.table.cols.map(c => String(c.label || ''));
+    const body = d.table.rows.map(r => (r.c || []).map(c => c == null ? '' : String(c.f ?? c.v ?? '')));
+    return [head, ...body];
+  }
+  const r = await fetch(src + (src.includes('?') ? '&' : '?') + '_=' + Date.now(), {cache:'no-store'});
+  if (!r.ok) throw new Error('응답 코드 ' + r.status);
+  const txt = await r.text();
+  if (/^\s*</.test(txt)) throw new Error('private');
+  return parseCSV(txt);
+}
 async function poll(report){
-  const url = csvUrl(settings.sheetUrl);
-  if (!url) { setStatus(); return; }
+  const src = csvUrl(settings.sheetUrl);
+  if (!src) { setStatus(); return; }
   if (polling) return; polling = true;
   try {
-    const r = await fetch(url + (url.includes('?') ? '&' : '?') + '_=' + Date.now(), {cache:'no-store'});
-    if (!r.ok) throw new Error('응답 코드 ' + r.status);
-    const txt = await r.text();
-    if (/^\s*</.test(txt)) throw new Error('private');
-    const items = fromRows(parseCSV(txt)), fresh = [], ids = new Set(items.map(i => i.id));
+    const items = fromRows(await readSheet(src)), fresh = [], ids = new Set(items.map(i => i.id));
     for (const it of items) if (!seen.has(it.id)) { seen.add(it.id); remote.push(it); if (!firstPoll) fresh.push(it); }
     remote = remote.filter(i => ids.has(i.id));
     firstPoll = false; render();
     fresh.forEach(it => { if (!hidden.has(it.id)) arrive(it); });
     setStatus('ok'); report?.(true, items.length);
   } catch (e) {
-    setStatus('err'); report?.(false, e.message);
+    setStatus('err'); report?.(false, (e instanceof TypeError || /fetch|network|load failed/i.test(e.message)) ? 'blocked' : e.message);
   } finally { polling = false; }
 }
 function applySettings(){
@@ -584,7 +607,8 @@ function applySettings(){
 const report = (ok, info) => {
   $('#sMsg').textContent = ok ? `연결됐어요. 지금까지 받은 소원 ${info}개를 트리에 걸었어요.`
     : info === 'private' ? '스프레드시트가 비공개예요. 공유에서 ‘링크가 있는 모든 사용자(뷰어)’로 바꿔 주세요.'
-    : '불러오지 못했어요. 주소와 인터넷 연결을 확인해 주세요.';
+    : info === 'blocked' ? '시트를 읽지 못했어요. 시트 공유가 ‘링크가 있는 모든 사용자(뷰어)’인지, 학교 인터넷이 막는 건 아닌지 확인해 주세요.'
+    : '불러오지 못했어요. 시트 주소가 맞는지 확인해 주세요. (' + info + ')';
 };
 $('#sSave').addEventListener('click', () => {
   applySettings();
@@ -597,32 +621,35 @@ $('#sTest').addEventListener('click', () => {
 });
 
 function formInfo(u){
-  try {
-    const url = new URL(u), m = url.pathname.match(/\/forms\/d\/e\/([\w-]+)/);
-    if (!m) return null;
-    const es = [...url.searchParams].filter(([k]) => /^entry\.\d+$/.test(k));
-    if (!es.length) return {id:m[1]};
-    let w = es.find(([, v]) => /소원|바람|wish/i.test(v)), n = es.find(([, v]) => /이름|별명|name/i.test(v));
-    if (!w) w = es[es.length-1];
-    if (n === w) n = null;
-    if (!n && es.length > 1) n = es.find(e => e !== w);
-    return {id:m[1], s:w[0], n:n ? n[0] : ''};
-  } catch (e) { return null; }
+  u = (u || '').trim();
+  const m = u.match(/\/forms\/d\/(e\/)?([\w-]{20,})/);
+  if (!m) return null;
+  const es = [], re = /entry\.(\d+)=([^&#]*)/g; let x;
+  while ((x = re.exec(u))) { let v = x[2]; try { v = decodeURIComponent(v.replace(/\+/g, ' ')); } catch (e) {} es.push(['entry.' + x[1], v]); }
+  const base = {id:m[2], e:!!m[1], count:es.length};
+  if (!es.length) return base;
+  let w = es.find(([, v]) => /소원|바람|wish/i.test(v)), n = es.find(([, v]) => /이름|별명|name/i.test(v));
+  if (!w) w = es[es.length-1];
+  if (n === w) n = null;
+  if (!n && es.length > 1) n = es.find(e => e !== w);
+  return Object.assign(base, {s:w[0], n:n ? n[0] : ''});
 }
 function qrTarget(){
   const f = formInfo(settings.formUrl), page = settings.pageUrl.split('#')[0].split('?')[0];
   if (/^https:\/\//.test(page) && f && f.s) {
-    const q = new URLSearchParams({w:'1', f:f.id, s:f.s}); if (f.n) q.set('n', f.n);
+    const q = new URLSearchParams({w:'1', f:(f.e ? '' : 'd.') + f.id, s:f.s}); if (f.n) q.set('n', f.n);
     return {url:page + '?' + q, kind:'page'};
   }
-  if (f && f.s) return {url:`https://docs.google.com/forms/d/e/${f.id}/viewform`, kind:'form'};
+  if (f && f.s) return {url:`https://docs.google.com/forms/d/${f.e ? 'e/' : ''}${f.id}/viewform`, kind:'form'};
   return settings.formUrl ? {url:settings.formUrl, kind:'form'} : null;
 }
 function whereHint(){
   const t = qrTarget(), f = formInfo(settings.formUrl);
-  $('#qrWhere').textContent = !t ? '' : t.kind === 'page' ? '지금 QR을 찍으면 이 디자인의 소원 쓰기 페이지가 열려요.'
-    : settings.pageUrl && !(f && f.s) ? '게시 주소를 쓰려면 ‘미리 채워진 링크’가 필요해요. 지금은 QR을 찍으면 구글 설문지가 열려요.'
-    : '지금 QR을 찍으면 구글 설문지가 열려요.';
+  const found = f && f.s ? ` (설문지에서 ${f.n ? '이름·소원' : '소원'} 칸을 찾았어요)` : '';
+  $('#qrWhere').textContent = !t ? '' : t.kind === 'page' ? '지금 QR을 찍으면 이 디자인의 소원 쓰기 페이지가 열려요.' + found
+    : settings.pageUrl && !(f && f.s) ? '설문지 링크에서 entry 칸을 찾지 못했어요. ‘양식 미리 작성’에서 이름·소원을 적고 복사한 링크인지 확인해 주세요. 지금은 QR을 찍으면 구글 설문지가 열려요.'
+    : settings.pageUrl && !/^https:\/\//.test(settings.pageUrl) ? '게시 주소는 https:// 로 시작해야 해요.'
+    : '지금 QR을 찍으면 구글 설문지가 열려요.' + found;
 }
 window.drawQR = function(){
   const box = $('#qrbox'), t = qrTarget(), u = t ? t.url : '';
@@ -641,7 +668,7 @@ function phoneMode(P){
   document.body.classList.add('phone-mode');
   $('#app').hidden = true; $('#phone').hidden = false;
   const id = P.get('f'), sk = P.get('s'), nk = P.get('n');
-  if (!(id && /^[\w-]+$/.test(id) && /^entry\.\d+$/.test(sk || '') && (!nk || /^entry\.\d+$/.test(nk)))) {
+  if (!(id && /^(d\.)?[\w-]+$/.test(id) && /^entry\.\d+$/.test(sk || '') && (!nk || /^entry\.\d+$/.test(nk)))) {
     $('#pForm').hidden = true; $('#pMsg').textContent = 'QR 주소가 올바르지 않아요. 부스 칠판의 QR을 다시 찍어 주세요.'; return;
   }
   const cnt = () => { $('#pCnt').textContent = `${$('#pText').value.length}/60`; };
@@ -653,7 +680,7 @@ function phoneMode(P){
     const b = $('#pBtn'); b.disabled = true; b.textContent = '보내는 중…'; $('#pMsg').textContent = '';
     const body = new URLSearchParams(); body.set(sk, text); if (nk) body.set(nk, $('#pName').value.trim());
     try {
-      await fetch(`https://docs.google.com/forms/d/e/${id}/formResponse`, {method:'POST', mode:'no-cors', body});
+      await fetch(`https://docs.google.com/forms/d/${id.startsWith('d.') ? id.slice(2) : 'e/' + id}/formResponse`, {method:'POST', mode:'no-cors', body});
       $('#pText').value = ''; cnt();
       $('#pForm').hidden = true; $('#pDone').hidden = false;
     } catch (err) {
